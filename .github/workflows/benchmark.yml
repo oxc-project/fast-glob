@@ -77,4 +77,3 @@ jobs:
         uses: oxc-project/seabed/actions/criterion@55b60fbaead342a9d99525ca7acc892aae192e8f
         with:
           benchmarks: ${{ steps.build.outputs.benches }}
-          repeat: 2

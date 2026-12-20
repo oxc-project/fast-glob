@@ -23,30 +23,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  benchmark:
-    name: Benchmark
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write # required for OIDC authentication with CodSpeed
-    steps:
-      - uses: taiki-e/checkout-action@7d1e50e93dc4fb3bba58f85018fadf77898aee8b # v1.4.2
-
-      - uses: oxc-project/setup-rust@3d6fb132fbe7cdcb66bf8ec193911c2945369d12 # v1.0.17
-        with:
-          cache-key: benchmark
-          save-cache: ${{ github.ref_name == 'main' }}
-          tools: cargo-codspeed
-
-      - name: Build benchmark
-        run: cargo codspeed build -p fast-glob --features codspeed
-
-      - name: Run benchmark
-        uses: CodSpeedHQ/action@c4fd08a3a159bd0cc208da1e0edf32b8c47d75e5 # v5.4.0
-        timeout-minutes: 15
-        with:
-          mode: simulation
-          run: cargo codspeed run
-
   seabed:
     name: Seabed
     # Fork PRs get no OIDC token to upload with, so skip them before building.
@@ -73,7 +49,8 @@ jobs:
           [[ -n $benches ]]
           { echo 'benches<<EOF'; echo "$benches"; echo 'EOF'; } >> "$GITHUB_OUTPUT"
 
-      - name: Count instructions
-        uses: oxc-project/seabed/actions/criterion@55b60fbaead342a9d99525ca7acc892aae192e8f
+      - name: Measure with Seabed
+        uses: oxc-project/seabed/actions/criterion@22c3678805c94e1cc25f24b3ecb4a8a4b5ebbe12
         with:
           benchmarks: ${{ steps.build.outputs.benches }}
+          tools: inscount valgrind

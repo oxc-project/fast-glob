@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.3](https://github.com/oxc-project/fast-glob/compare/v1.1.2...v1.1.3) - 2026-12-24
+
+### Other
+
+- *(benchmark)* replace CodSpeed with Seabed's Valgrind cycle estimates ([#195](https://github.com/oxc-project/fast-glob/pull/195))
+- *(benchmark)* count instructions with Seabed ([#193](https://github.com/oxc-project/fast-glob/pull/193))
+
 ## [1.1.2](https://github.com/oxc-project/fast-glob/compare/v1.1.1...v1.1.2) - 2026-09-21
 
 ### Fixed

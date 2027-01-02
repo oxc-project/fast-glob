@@ -60,11 +60,11 @@
 
 /**
  * The following code was originally forked from
- * https://github.com/devongovett/glob-match/blob/d5a6c67/src/lib.rs
+ * <https://github.com/devongovett/glob-match/blob/d5a6c67/src/lib.rs>
  *
  * MIT Licensed
  * Copyright (c) 2023 Devon Govett
- * https://github.com/devongovett/glob-match/tree/main/LICENSE
+ * <https://github.com/devongovett/glob-match/tree/main/LICENSE>
  */
 use std::fmt;
 use std::path::is_separator;

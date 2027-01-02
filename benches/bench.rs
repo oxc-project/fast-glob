@@ -1,5 +1,5 @@
 use criterion::{Criterion, criterion_group, criterion_main};
-use wax::Pattern;
+use wax::Program;
 
 fn simple_match(c: &mut Criterion) {
     let mut group = c.benchmark_group("simple_match");

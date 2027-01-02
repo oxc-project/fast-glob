@@ -91,7 +91,44 @@ struct Wildcard {
     brace_depth: u32,
 }
 
-type BraceStack = ArrayVec<(u32, u32), MAX_BRACE_GROUPS>;
+#[derive(Default)]
+struct BraceStack {
+    /// The `{` and the start of the selected branch of every group entered so far.
+    branches: ArrayVec<(u32, u32), MAX_BRACE_GROUPS>,
+    /// Only looked for when a group follows a wildcard.
+    simple_tail: Option<SimpleTail>,
+}
+
+/// The end of a glob that has only literals, `?` and brace groups, so that
+/// nothing in it can set a wildcard or be invalid, but for an unclosed brace.
+#[derive(Clone, Copy)]
+struct SimpleTail {
+    start: usize,
+    brace_groups: usize,
+}
+
+impl SimpleTail {
+    const NONE: Self = Self { start: usize::MAX, brace_groups: 0 };
+
+    #[inline]
+    fn find(glob: &[u8]) -> Self {
+        let mut start = glob.len();
+        let mut brace_groups = 0;
+        while start > 0 && !matches!(glob[start - 1], b'*' | b'[' | b'\\') {
+            start -= 1;
+            brace_groups += usize::from(glob[start] == b'{');
+        }
+        Self { start, brace_groups }
+    }
+}
+
+/// A [`State`] without wildcards, for where there is nothing to backtrack to.
+#[derive(Clone, Copy)]
+struct Cursor {
+    glob_index: usize,
+    path_index: usize,
+    brace_depth: usize,
+}
 
 /// An error describing why a glob pattern is invalid, returned by [`validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -238,29 +275,94 @@ pub fn validate(glob: impl AsRef<[u8]>) -> Result<(), Error> {
 /// pattern was detected as invalid, so tests can check the latter against
 /// [`validate`].
 fn glob_match_internal(glob: &[u8], path: &[u8]) -> (bool, bool) {
-    let mut state = State::default();
-
-    let mut negated = false;
-    while state.glob_index < glob.len() && glob[state.glob_index] == b'!' {
-        negated = !negated;
-        state.glob_index += 1;
+    if glob.first() == Some(&b'!') {
+        return match_negated(glob, path);
     }
+    match_pattern(glob, path, 0)
+}
 
-    let mut brace_stack = BraceStack::new();
-    let mut invalid_pattern = false;
-    let match_start = state.glob_index;
-    let matched =
-        state.glob_match_from(glob, path, match_start, &mut brace_stack, &mut invalid_pattern);
+/// Not inlined, to keep the more common globs without `!` cheap.
+#[inline(never)]
+fn match_negated(glob: &[u8], path: &[u8]) -> (bool, bool) {
+    let match_start = glob.iter().take_while(|&&c| c == b'!').count();
+    let negated = match_start % 2 == 1;
+    let (matched, invalid_pattern) = match_pattern(glob, path, match_start);
 
     // A negated glob matches every path its pattern does not — for an invalid
     // pattern that would be every path, even when the matcher never reaches
     // the invalid construct (e.g. after an early literal mismatch). Gate the
     // negation flip on validity instead of relying on lazy detection.
-    if negated && !matched && !invalid_pattern && validate(glob).is_err() {
+    if negated && !matched && !invalid_pattern && may_be_invalid(glob) && is_invalid(glob) {
         return (false, true);
     }
 
     (negated ^ matched, invalid_pattern)
+}
+
+/// Matches the glob from `match_start` on, after any `!`.
+#[inline(always)]
+fn match_pattern(glob: &[u8], path: &[u8], match_start: usize) -> (bool, bool) {
+    match skip_literal_prefix(glob, path, match_start) {
+        Some(start) if ends_like(&glob[start..], &path[start - match_start..]) => {
+            match_from_wildcard(glob, path, match_start, start)
+        }
+        _ => (false, false),
+    }
+}
+
+/// Matches from the first character of the glob that is not plain text, at
+/// `start`. Not inlined, as most paths are rejected before.
+#[inline(never)]
+fn match_from_wildcard(glob: &[u8], path: &[u8], match_start: usize, start: usize) -> (bool, bool) {
+    let mut state =
+        State { glob_index: start, path_index: start - match_start, ..State::default() };
+    let mut brace_stack = BraceStack::default();
+    let mut invalid_pattern = false;
+    let matched =
+        state.glob_match_from(glob, path, match_start, &mut brace_stack, &mut invalid_pattern);
+    (matched, invalid_pattern)
+}
+
+/// Returns where the plain text that the glob has from `match_start` on ends,
+/// or `None` if the path starts differently, which decides most calls.
+#[inline(always)]
+fn skip_literal_prefix(glob: &[u8], path: &[u8], match_start: usize) -> Option<usize> {
+    let mut path = path.iter();
+    for (index, &c) in glob.iter().enumerate().skip(match_start) {
+        // Most characters are letters, which takes a single comparison.
+        let is_plain = c.is_ascii_lowercase() || !matches!(c, b'*' | b'?' | b'[' | b'{' | b'\\');
+        if !is_plain {
+            return Some(index);
+        }
+        if !path.next().is_some_and(|&p| is_same(c, p)) {
+            return None;
+        }
+    }
+    Some(glob.len())
+}
+
+/// Whether the glob has a `{`, `[` or `\`. It is always valid without, and a
+/// negated glob is checked for each path that it matches. `true` if in doubt.
+#[inline(always)]
+fn may_be_invalid(glob: &[u8]) -> bool {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    // Without the bit for the case, `{` is `[`, and `\` is the next one.
+    let has_any = |bytes: &[u8; 8]| {
+        let word = u64::from_ne_bytes(*bytes) & (ONES * 0x5f);
+        let has_zero = |word: u64| word.wrapping_sub(ONES) & !word & (ONES * 0x80);
+        has_zero(word ^ (ONES * 0x5b)) | has_zero(word ^ (ONES * 0x5c)) != 0
+    };
+    match glob.last_chunk() {
+        Some(last) => has_any(last) || glob.as_chunks().0.iter().any(has_any),
+        None => glob.iter().any(|&c| matches!(c, b'{' | b'[' | b'\\')),
+    }
+}
+
+/// The slow part of checking a negated glob, kept out of the way of the matcher.
+#[cold]
+#[inline(never)]
+fn is_invalid(glob: &[u8]) -> bool {
+    validate(glob).is_err()
 }
 
 /// Returns the index just past the `]` closing the character class opened by
@@ -286,6 +388,58 @@ fn skip_class(glob: &[u8], index: usize) -> Option<usize> {
     }
 }
 
+/// Whether the plain character `c` of a glob matches `p`.
+#[inline(always)]
+fn is_same(c: u8, p: u8) -> bool {
+    c == p || (c == b'/' && is_separator(p as char))
+}
+
+/// If nothing in the glob from `start` on can match a separator, returns the
+/// [`SimpleTail`] of the glob. `None` if in doubt.
+#[inline(always)]
+fn find_tail_within_segment(glob: &[u8], start: usize) -> Option<SimpleTail> {
+    let mut tail = SimpleTail { start, brace_groups: 0 };
+    for (index, &c) in glob.iter().enumerate().skip(start) {
+        match c {
+            b'a'..=b'z' => {}
+            b'/' | b'\\' => return None,
+            b'*' if index > start && glob[index - 1] == b'*' => return None,
+            b'*' | b'[' => tail = SimpleTail { start: index + 1, brace_groups: 0 },
+            b'{' => tail.brace_groups += 1,
+            _ => {}
+        }
+    }
+    Some(tail)
+}
+
+/// Compares the plain text a glob ends with to the end of the path, and returns
+/// `false` if the glob can't match because of it.
+#[inline(always)]
+fn ends_like(glob: &[u8], path: &[u8]) -> bool {
+    let mut path_end = path.len();
+    let mut index = glob.len();
+    while index > 0 {
+        index -= 1;
+        let c = glob[index];
+        if !c.is_ascii_lowercase()
+            && matches!(c, b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b',' | b'\\')
+        {
+            return true;
+        }
+        if path_end == 0 || !is_same(c, path[path_end - 1]) {
+            // `**/` also matches nothing, and a character after `\` isn't plain.
+            return index > 0
+                && match glob[index - 1] {
+                    b'\\' => true,
+                    b'*' | b'}' => c == b'/',
+                    _ => false,
+                };
+        }
+        path_end -= 1;
+    }
+    true
+}
+
 #[inline(always)]
 fn unescape(c: &mut u8, glob: &[u8], state: &mut State, invalid_pattern: &mut bool) -> bool {
     if *c == b'\\' {
@@ -307,7 +461,187 @@ fn unescape(c: &mut u8, glob: &[u8], state: &mut State, invalid_pattern: &mut bo
     true
 }
 
+/// Returns the index of the next `,` of the brace group around `index`, or of
+/// the `}` that closes it, or `None` if it is unclosed.
+#[inline(always)]
+fn find_branch_end(glob: &[u8], mut index: usize, stop_at_comma: bool) -> Option<usize> {
+    let mut nested = 0;
+    loop {
+        match *glob.get(index)? {
+            // Most characters, and not syntax: one comparison is enough.
+            b'a'..=b'z' => {}
+            b'{' => nested += 1,
+            b'}' if nested == 0 => return Some(index),
+            b'}' => nested -= 1,
+            b',' if nested == 0 && stop_at_comma => return Some(index),
+            b'[' => {
+                index = skip_class(glob, index)?;
+                continue;
+            }
+            b'\\' => index += 1,
+            _ => {}
+        }
+        index += 1;
+    }
+}
+
+impl Cursor {
+    /// Matches the brace group at the cursor and everything after it.
+    fn match_brace(
+        self,
+        glob: &[u8],
+        path: &[u8],
+        brace_stack: &mut BraceStack,
+        invalid_pattern: &mut bool,
+    ) -> bool {
+        let mut matched = false;
+        let mut branch = Self {
+            glob_index: self.glob_index + 1,
+            path_index: self.path_index,
+            brace_depth: self.brace_depth + 1,
+        };
+
+        loop {
+            let entry = (self.glob_index as u32, branch.glob_index as u32);
+            if brace_stack.branches.try_push(entry).is_err() {
+                *invalid_pattern = true;
+                return false;
+            }
+            matched |= branch.match_branch(glob, path, brace_stack, invalid_pattern);
+            brace_stack.branches.pop();
+
+            match find_branch_end(glob, branch.glob_index, true) {
+                Some(end) if glob[end] == b',' => branch.glob_index = end + 1,
+                Some(_) => return matched,
+                None => {
+                    *invalid_pattern = true;
+                    return false;
+                }
+            }
+        }
+    }
+
+    /// Matches the brace branch that starts at the cursor and everything after
+    /// its group. Most branches differ from the path before their first
+    /// wildcard, so a [`State`] is only set up once there is one.
+    #[inline]
+    fn match_branch(
+        mut self,
+        glob: &[u8],
+        path: &[u8],
+        brace_stack: &mut BraceStack,
+        invalid_pattern: &mut bool,
+    ) -> bool {
+        let match_start = self.glob_index;
+        while let Some(&c) = glob.get(self.glob_index) {
+            match c {
+                b'{' => return self.match_brace(glob, path, brace_stack, invalid_pattern),
+                b',' | b'}' if self.brace_depth > 0 => {
+                    let Some(end) = find_branch_end(glob, self.glob_index, false) else {
+                        return false;
+                    };
+                    self.glob_index = end;
+                    self.brace_depth -= 1;
+                }
+                b'*' | b'[' | b'\\' => {
+                    let state = State {
+                        glob_index: self.glob_index,
+                        path_index: self.path_index,
+                        brace_depth: self.brace_depth,
+                        ..State::default()
+                    };
+                    return state.match_branch(
+                        glob,
+                        path,
+                        match_start,
+                        brace_stack,
+                        invalid_pattern,
+                    );
+                }
+                _ => {
+                    let Some(&p) = path.get(self.path_index) else { return false };
+                    let is_match = match c {
+                        b'?' => !is_separator(p as char),
+                        b'/' => is_separator(p as char),
+                        _ => p == c,
+                    };
+                    if !is_match {
+                        return false;
+                    }
+                    self.path_index += 1;
+                }
+            }
+            self.glob_index += 1;
+        }
+        self.path_index == path.len()
+    }
+}
+
 impl State {
+    /// Whether to match the brace group here, which follows a wildcard, with a
+    /// [`Cursor`]: everything from here on has to be in the [`SimpleTail`].
+    #[inline]
+    fn can_match_with_cursor(&self, glob: &[u8], brace_stack: &mut BraceStack) -> bool {
+        // Without a literal before the group, as in `*{a,b}`, it is entered at so
+        // many path positions that reading its branches each time costs more.
+        if matches!(glob[self.glob_index - 1], b'*' | b'?' | b'/' | b'}') {
+            return false;
+        }
+        let tail = *brace_stack.simple_tail.get_or_insert_with(|| SimpleTail::find(glob));
+        // Too many groups have to be reported as invalid, which a `State` does.
+        self.glob_index >= tail.start
+            && brace_stack.branches.len() + tail.brace_groups <= MAX_BRACE_GROUPS
+    }
+
+    /// Lets a `**/` match up to the last path segment.
+    #[inline(always)]
+    fn skip_to_last_segment(&mut self, path: &[u8]) {
+        let rest = &path[self.path_index..];
+        if let Some(separator) = rest.iter().rposition(|&p| is_separator(p as char)) {
+            self.path_index += separator + 1;
+            self.wildcard.path_index = self.path_index as u32 + 1;
+        }
+    }
+
+    /// Lets a `**/` match up to the next path segment that starts with the plain
+    /// character after it, or up to the end of the path if there is none.
+    #[inline(always)]
+    fn skip_to_next_segment(&mut self, glob: &[u8], path: &[u8]) {
+        let next = match glob.get(self.glob_index) {
+            None | Some(b'*' | b'?' | b'[' | b'{' | b'}' | b',' | b'\\' | b'/') => return,
+            Some(&c) => c,
+        };
+        let mut start = self.path_index;
+        while start < path.len() && path[start] != next {
+            while start < path.len() && !is_separator(path[start] as char) {
+                start += 1;
+            }
+            start += 1;
+        }
+        // If there is none, this is past the end.
+        start = start.min(path.len());
+        self.path_index = start;
+        self.wildcard.path_index = start as u32 + 1;
+    }
+
+    /// Lets a `*` match up to where the plain character after it, or the end of
+    /// the glob, can match. It can't go past a separator.
+    #[inline(always)]
+    fn skip_to_next_literal(&mut self, glob: &[u8], path: &[u8]) {
+        let next = match glob.get(self.glob_index) {
+            Some(b'*' | b'?' | b'[' | b'{' | b'}' | b',' | b'\\') => return,
+            Some(&c) => c,
+            None => b'/',
+        };
+        while let Some(&p) = path.get(self.path_index) {
+            if p == next || is_separator(p as char) {
+                break;
+            }
+            self.path_index += 1;
+        }
+        self.wildcard.path_index = self.path_index as u32 + 1;
+    }
+
     #[inline(always)]
     fn backtrack(&mut self) {
         self.glob_index = self.wildcard.glob_index as usize;
@@ -331,7 +665,7 @@ impl State {
     }
 
     #[inline(always)]
-    fn skip_to_separator(&mut self, path: &[u8], is_end_invalid: bool) {
+    fn skip_to_separator(&mut self, path: &[u8]) {
         if self.path_index == path.len() {
             self.wildcard.path_index += 1;
             return;
@@ -342,11 +676,7 @@ impl State {
             path_index += 1;
         }
 
-        if is_end_invalid || path_index != path.len() {
-            path_index += 1;
-        }
-
-        self.wildcard.path_index = path_index as u32;
+        self.wildcard.path_index = path_index as u32 + 1;
         self.globstar = self.wildcard;
     }
 
@@ -382,6 +712,17 @@ impl State {
         }
     }
 
+    fn match_branch(
+        mut self,
+        glob: &[u8],
+        path: &[u8],
+        match_start: usize,
+        brace_stack: &mut BraceStack,
+        invalid_pattern: &mut bool,
+    ) -> bool {
+        self.glob_match_from(glob, path, match_start, brace_stack, invalid_pattern)
+    }
+
     fn match_brace_branch(
         &self,
         glob: &[u8],
@@ -392,7 +733,7 @@ impl State {
         invalid_pattern: &mut bool,
     ) -> bool {
         // Gracefully reject patterns with more groups than BraceStack capacity.
-        if brace_stack.try_push((open_brace_index as u32, branch_index as u32)).is_err() {
+        if brace_stack.branches.try_push((open_brace_index as u32, branch_index as u32)).is_err() {
             *invalid_pattern = true;
             return false;
         }
@@ -406,7 +747,7 @@ impl State {
         let matched =
             branch_state.glob_match_from(glob, path, branch_index, brace_stack, invalid_pattern);
 
-        brace_stack.pop();
+        brace_stack.branches.pop();
 
         matched
     }
@@ -518,7 +859,6 @@ impl State {
                             // a complete path segment.
                             let mut after_globstar = self.clone();
                             after_globstar.skip_branch_ends(glob);
-                            let is_end_invalid = after_globstar.glob_index < glob.len();
 
                             if (self.glob_index.saturating_sub(match_start) < 3
                                 || glob[self.glob_index - 3] == b'/')
@@ -527,15 +867,37 @@ impl State {
                             {
                                 self.glob_index = after_globstar.glob_index;
                                 self.brace_depth = after_globstar.brace_depth;
-                                if is_end_invalid {
-                                    self.glob_index += 1;
+                                if self.glob_index >= glob.len() {
+                                    // A `**` at the end matches everything.
+                                    return true;
                                 }
+                                self.glob_index += 1;
 
-                                self.skip_to_separator(path, is_end_invalid);
+                                // Only asked once: after going to the last segment, there is
+                                // no coming back to the same `**`.
+                                let is_first_visit = self.globstar.path_index == 0
+                                    || self.globstar.glob_index != self.wildcard.glob_index;
+                                let tail = if is_first_visit {
+                                    find_tail_within_segment(glob, self.glob_index)
+                                } else {
+                                    None
+                                };
+                                if let Some(tail) = tail {
+                                    brace_stack.simple_tail.get_or_insert(tail);
+                                    self.skip_to_last_segment(path);
+                                } else {
+                                    self.skip_to_next_segment(glob, path);
+                                }
+                                self.skip_to_separator(path);
                                 in_globstar = true;
+                            } else {
+                                // Going back to this `**` from a later brace branch can take it
+                                // for a whole segment, so each branch has to go back by itself.
+                                brace_stack.simple_tail = Some(SimpleTail::NONE);
                             }
                         } else {
                             self.glob_index += 1;
+                            self.skip_to_next_literal(glob, path);
                         }
 
                         if !in_globstar
@@ -615,7 +977,7 @@ impl State {
                     }
                     b'{' => {
                         if let Some((_, branch_index)) =
-                            brace_stack.iter().find(|(open_brace_index, _)| {
+                            brace_stack.branches.iter().find(|(open_brace_index, _)| {
                                 *open_brace_index == self.glob_index as u32
                             })
                         {
@@ -623,7 +985,24 @@ impl State {
                             self.brace_depth += 1;
                             continue;
                         }
-                        return self.match_brace(glob, path, brace_stack, invalid_pattern);
+
+                        let has_wildcard = self.wildcard.path_index > 0;
+                        if has_wildcard && !self.can_match_with_cursor(glob, brace_stack) {
+                            return self.match_brace(glob, path, brace_stack, invalid_pattern);
+                        }
+
+                        let cursor = Cursor {
+                            glob_index: self.glob_index,
+                            path_index: self.path_index,
+                            brace_depth: self.brace_depth,
+                        };
+                        if cursor.match_brace(glob, path, brace_stack, invalid_pattern) {
+                            return true;
+                        }
+                        if !has_wildcard || *invalid_pattern {
+                            return false;
+                        }
+                        // No branch matches here: backtrack once for all of them.
                     }
                     b',' | b'}' if self.brace_depth > 0 => {
                         self.skip_branch(glob);

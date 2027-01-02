@@ -1873,4 +1873,159 @@ mod tests {
         assert!(glob_match("!!**", "a/b"));
         assert!(!glob_match("!!!**", "a/b"));
     }
+
+    /// A glob with braces matches what any of its expansions matches.
+    #[test]
+    fn braces_match_like_their_expansions() {
+        const CASES: &[(&str, &[&str])] = &[
+            // Only literals, `?` and braces are left after the last wildcard.
+            ("**/*.{js,ts,tsx}", &["**/*.js", "**/*.ts", "**/*.tsx"]),
+            ("*{a/b,/b,b}", &["*a/b", "*/b", "*b"]),
+            ("**/{a,a/b}{,/b}", &["**/a", "**/a/b", "**/a/b/b"]),
+            ("**/?{a,?{b,.ts}}", &["**/?a", "**/??b", "**/??.ts"]),
+            (
+                "{a,b}/**/*{.test,}.ts",
+                &["a/**/*.test.ts", "b/**/*.test.ts", "a/**/*.ts", "b/**/*.ts"],
+            ),
+            // A group comes before the first wildcard, class or escape.
+            ("{,a/}{,b/}*.ts", &["*.ts", "a/*.ts", "b/*.ts", "a/b/*.ts"]),
+            ("{a,**}/b", &["a/b", "**/b"]),
+            ("{a/[ab],\\c,[,}]}{,/b}", &["a/[ab]", "a/[ab]/b", "c", "c/b", "[,}]", "[,}]/b"]),
+            // Another wildcard, class or escape follows a group after a wildcard.
+            ("**/{a,b}/*.ts", &["**/a/*.ts", "**/b/*.ts"]),
+            ("*.{[jt]s,t\\sx}", &["*.[jt]s", "*.tsx"]),
+        ];
+        const PATHS: &[&str] = &[
+            "",
+            "a",
+            "b",
+            "c",
+            "c/b",
+            ",",
+            "}",
+            "/b",
+            "ab",
+            "a/a",
+            "a/b",
+            "b/b",
+            "}/b",
+            "a/b/b",
+            "a/b/b/b",
+            "b/a/b",
+            "ba/b",
+            "b/ba",
+            "a.ts",
+            "b.js",
+            "a.b.tsx",
+            "a.ts.b",
+            "a/b.ts",
+            "a/b/c.ts",
+            "b/a/b.test.ts",
+            "b/a.b/c.d.js",
+            "a/b/a/b/a.tsx",
+            "a/b/c.tsx/",
+        ];
+        for (glob, expansions) in CASES {
+            for path in PATHS {
+                let expected = expansions.iter().any(|expansion| glob_match(expansion, path));
+                assert_eq!(glob_match(glob, path), expected, "{glob:?} on {path:?}");
+                let negated = format!("!{glob}");
+                assert_eq!(glob_match(&negated, path), !expected, "{negated:?} on {path:?}");
+            }
+        }
+    }
+
+    /// Groups after a `**` that is not a whole segment go back to it from each
+    /// branch, which decides what these match.
+    #[test]
+    fn braces_after_partial_segment_globstar() {
+        assert!(glob_match("**/a**/{a,b}", "a/b"));
+        assert!(glob_match("**/a**/{}", "a/a"));
+        assert!(!glob_match("**/a**/{a,b}", "b/b"));
+    }
+
+    /// The plain text at the start and the end of a glob is compared first.
+    #[test]
+    fn plain_start_and_end() {
+        for (glob, matching, other) in [
+            (
+                "src/**/*.ts",
+                &["src/a.ts", "src/a/b.ts", "src/.ts"][..],
+                &["src", "sr/a.ts", "src/a.tsx", "src/ts"][..],
+            ),
+            ("a*a", &["aa", "aba"], &["a", "ab", "a/a"]),
+            ("ab*ba", &["abba", "ab-ba"], &["aba", "abbab"]),
+            ("**/b", &["b", "a/b", "/b"], &["ab", "b/", ""]),
+            ("{**}/b", &["b", "a/b"], &["ab"]),
+            ("**/", &["", "a/", "a/b/"], &["a", "a/b"]),
+            ("a/**/", &["a/", "a/b/"], &["a", "a/b", "b/"]),
+            // A letter after a backslash may be another character.
+            ("*\\n", &["a\n", "\n"], &["an", "n"]),
+            ("*\\na", &["a\na"], &["ana", "na"]),
+            ("*\\*", &["a*", "*"], &["a", ""]),
+            // These are plain outside of braces and classes.
+            ("*a,b}", &["a,b}", "-a,b}"], &["a", "ab}"]),
+            ("*]", &["]", "a]"], &["a"]),
+        ] {
+            for path in matching {
+                assert!(glob_match(glob, path), "{glob:?} should match {path:?}");
+                assert!(!glob_match(format!("!{glob}"), path), "!{glob:?} on {path:?}");
+            }
+            for path in other {
+                assert!(!glob_match(glob, path), "{glob:?} should not match {path:?}");
+                assert!(glob_match(format!("!{glob}"), path), "!{glob:?} on {path:?}");
+            }
+        }
+    }
+
+    /// Wildcards go straight to the next place where what follows can match.
+    #[test]
+    fn wildcards_skip_to_what_follows() {
+        for (glob, matching, other) in [
+            // Only whole segments, also if there is no other one.
+            ("**/b/", &["b/", "a/b/"][..], &["ab/", "a/ab/", "a{b/"][..]),
+            ("**/b/**", &["b/", "b/a", "a/b/a", "ab/b/a"], &["b", "ab/a", "a/b", "bb/a"]),
+            ("**/b/*/c", &["b/a/c", "b/b/a/c", "b/b/b/c"], &["b/c", "b/a/a/c"]),
+            // Only the last segment can match.
+            ("**/*b*", &["b", "a/b", "b/ab", "a/b/cbc"], &["b/a", "b/", ""]),
+            ("**/a?", &["ab", "a/ab"], &["ab/a", "ab/", "a/b"]),
+            ("**/*.{a,b/c}", &["x.a", "x/y.a", "x.b/c", "y/x.b/c"], &["x.a/y", "x.b", "x.b/c/d"]),
+            ("**/[!b]", &["a", "b/a"], &["a/b", "ab", "a/"]),
+            // A star stays within its segment.
+            ("*b*c", &["bc", "abbc", "b-bc-c"], &["b/c", "abb", "cb"]),
+            ("*/b", &["/b", "a/b"], &["b", "a/a/b", "a/"]),
+            ("a*", &["a", "ab"], &["a/", "a/b"]),
+            ("**/a*", &["a", "b/a", "b/ab"], &["a/b", "ab/", "b"]),
+            ("**/a*/*", &["a/b", "ab/", "b/a/b"], &["a", "ba/b", "a/b/c"]),
+            ("*{a,**}", &["a", "ba"], &[]),
+        ] {
+            for path in matching {
+                assert!(glob_match(glob, path), "{glob:?} should match {path:?}");
+            }
+            for path in other {
+                assert!(!glob_match(glob, path), "{glob:?} should not match {path:?}");
+            }
+        }
+    }
+
+    /// A negated glob is checked for what can be invalid, several characters at
+    /// a time, before it is validated as a whole.
+    #[test]
+    fn negated_globs_of_any_length_are_validated() {
+        for length in 0..40 {
+            for position in 0..=length {
+                let (start, end) = ("a".repeat(position), "b".repeat(length - position));
+                for invalid in ["{", "["] {
+                    let glob = format!("!{start}{invalid}{end}");
+                    assert!(!glob_match(&glob, "other"), "{glob:?}");
+                }
+                // `|` and the others only look like the characters that are searched.
+                for valid in ["{c}", "[c]", "\\\\", "|", "}", "]", ";", "<", "\u{db}", "*"] {
+                    let glob = format!("!{start}{valid}{end}x");
+                    assert!(glob_match(&glob, "other"), "{glob:?}");
+                }
+            }
+            assert!(!glob_match(format!("!{}\\", "a".repeat(length)), "other"));
+        }
+    }
 }

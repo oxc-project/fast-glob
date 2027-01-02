@@ -297,7 +297,7 @@ fn match_after_prefix(glob: &[u8], path: &[u8], prefix_length: usize) -> (bool, 
 #[inline(always)]
 fn match_literal_prefix(glob: &[u8], path: &[u8]) -> Option<usize> {
     let length =
-        glob.iter().zip(path).take_while(|&(&c, &p)| LITERALS[c as usize] == p as u16).count();
+        glob.iter().zip(path).take_while(|&(&c, &p)| LITERALS.0[c as usize] == p as u16).count();
     let is_possible = match glob.get(length) {
         None => length == path.len(),
         // On Windows, `/` also stands for `\\`. Leave that to the matcher.
@@ -307,10 +307,14 @@ fn match_literal_prefix(glob: &[u8], path: &[u8]) -> Option<usize> {
     is_possible.then_some(length)
 }
 
+/// Aligned, so that looking up common characters touches as few cache lines as possible.
+#[repr(align(64))]
+struct LiteralTable([u16; 256]);
+
 /// The characters that always stand for themselves in a glob, outside of a
 /// brace group. Special characters have a value that no byte of a path equals, so
 /// that one comparison tells whether a path has the same literal.
-static LITERALS: [u16; 256] = {
+static LITERALS: LiteralTable = {
     let mut literals = [0; 256];
     let mut c = 0;
     while c < 256 {
@@ -320,12 +324,12 @@ static LITERALS: [u16; 256] = {
         };
         c += 1;
     }
-    literals
+    LiteralTable(literals)
 };
 
 #[inline(always)]
 fn is_literal(c: u8) -> bool {
-    LITERALS[c as usize] == c as u16
+    LITERALS.0[c as usize] == c as u16
 }
 
 /// Like `path.ends_with(text)`, but most paths already differ in the last byte.
@@ -378,26 +382,9 @@ fn starts_with(path: &[u8], text: &[u8]) -> bool {
 }
 
 /// Returns the index of the first `c` or separator from `index` on, or the length
-/// of the path. Looks at eight characters at a time.
+/// of the path.
 #[inline(always)]
 fn find_or_separator(path: &[u8], mut index: usize, c: u8) -> usize {
-    const ONES: u64 = u64::from_ne_bytes([1; 8]);
-    // Sets the high bit of the first byte of `chunk` that is `c`. Bits after it can be wrong.
-    let find = |chunk: u64, c: u8| {
-        let zero_if_found = chunk ^ (ONES * u64::from(c));
-        zero_if_found.wrapping_sub(ONES) & !zero_if_found & (ONES << 7)
-    };
-    while let Some(chunk) = path.get(index..).and_then(|rest| rest.first_chunk()) {
-        let chunk = u64::from_le_bytes(*chunk);
-        let mut found = find(chunk, c) | find(chunk, b'/');
-        if is_separator('\\') {
-            found |= find(chunk, b'\\');
-        }
-        if found != 0 {
-            return index + found.trailing_zeros() as usize / 8;
-        }
-        index += 8;
-    }
     while index < path.len() && path[index] != c && !is_separator(path[index] as char) {
         index += 1;
     }
@@ -436,6 +423,21 @@ fn skip_class(glob: &[u8], index: usize) -> Option<usize> {
     }
 }
 
+/// The character that `c` stands for after a `\`. Escapes are rare, so this is kept
+/// out of the matcher, which is smaller and quicker to load without it.
+#[cold]
+#[inline(never)]
+fn escaped(c: u8) -> u8 {
+    match c {
+        b'a' => b'\x61',
+        b'b' => b'\x08',
+        b'n' => b'\n',
+        b'r' => b'\r',
+        b't' => b'\t',
+        c => c,
+    }
+}
+
 #[inline(always)]
 fn unescape(c: &mut u8, glob: &[u8], state: &mut State, invalid_pattern: &mut bool) -> bool {
     if *c == b'\\' {
@@ -445,14 +447,7 @@ fn unescape(c: &mut u8, glob: &[u8], state: &mut State, invalid_pattern: &mut bo
             *invalid_pattern = true;
             return false;
         }
-        *c = match glob[state.glob_index] {
-            b'a' => b'\x61',
-            b'b' => b'\x08',
-            b'n' => b'\n',
-            b'r' => b'\r',
-            b't' => b'\t',
-            c => c,
-        }
+        *c = escaped(glob[state.glob_index]);
     }
     true
 }
@@ -562,7 +557,8 @@ impl State {
             && (self.path_index == 0 || is_separator(path[self.path_index - 1] as char))
     }
 
-    #[inline(always)]
+    // Out of line to keep the matcher small.
+    #[inline(never)]
     fn skip_branch(&mut self, glob: &[u8]) {
         let end_brace_depth = self.brace_depth - 1;
         while self.glob_index < glob.len() {

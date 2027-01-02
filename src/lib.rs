@@ -550,11 +550,15 @@ impl State {
     /// Whether only a `*` is left before the literal text that the path is known
     /// to end with. At the start of a segment, after `**/`, that is a match: the
     /// text has no separator, so `*` takes the rest of the last segment.
+    ///
+    /// Not once the stack is full: the text can include a brace group, and that
+    /// one too many makes the pattern invalid, which the matcher has to see.
     #[inline(always)]
-    fn is_final_wildcard(&self, glob: &[u8], path: &[u8]) -> bool {
+    fn is_final_wildcard(&self, glob: &[u8], path: &[u8], brace_stack: &BraceStack) -> bool {
         self.glob_index + 1 == self.literal_end
             && glob[self.glob_index] == b'*'
             && (self.path_index == 0 || is_separator(path[self.path_index - 1] as char))
+            && !brace_stack.is_full()
     }
 
     // Out of line to keep the matcher small.
@@ -749,7 +753,7 @@ impl State {
                                     None => return true,
                                     Some(b'/') => {
                                         self.glob_index += 1;
-                                        if self.is_final_wildcard(glob, path) {
+                                        if self.is_final_wildcard(glob, path, brace_stack) {
                                             return true;
                                         }
                                         if !self.match_globstar(glob, path, brace_stack) {

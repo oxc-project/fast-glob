@@ -1991,4 +1991,27 @@ mod tests {
         check("{{a,b}c,{,d}}/e", &["ac/e", "bc/e", "/e", "d/e"], &["a/e", "c/e", "dc/e"]);
         check("{a,b}{,c}{d,e}", &["ad", "bce"], &["cd", "ac", "d"]);
     }
+
+    #[test]
+    fn too_many_brace_groups_before_literal_end() {
+        // Ten groups are supported, and the one at the end counts as well.
+        for end in ["/**/*{b,c}", "/**/*.{b,c}", "/**/**/*{,b}", "/**/*b{,c}"] {
+            for negation in ["", "!", "!!", "!!!"] {
+                for (group, groups) in [("{a}", 10), ("{a,b}", 10), ("{{a}}", 5)] {
+                    let glob = format!("{negation}{}{end}", group.repeat(groups));
+                    assert!(validate(&glob).is_err(), "{glob:?} should be invalid");
+                    for file in ["b", ".b", "x/b", "x/.b", "d"] {
+                        let path = format!("{}/{file}", "a".repeat(groups));
+                        assert!(!glob_match(&glob, &path), "{glob:?} should not match {path:?}");
+                    }
+                }
+            }
+        }
+        let groups = |count: usize| "{a}".repeat(count);
+        let (nine, ten) = ("a".repeat(9), "a".repeat(10));
+        let glob = format!("{}/**/*{{b,c}}", groups(9));
+        check(&glob, &[&format!("{nine}/b"), &format!("{nine}/x/xc")], &[&format!("{nine}/d")]);
+        let glob = format!("{}/**/*b", groups(10));
+        check(&glob, &[&format!("{ten}/b"), &format!("{ten}/x/xb")], &[&format!("{ten}/c")]);
+    }
 }

@@ -82,6 +82,9 @@ struct State {
 
     wildcard: Wildcard,
     globstar: Wildcard,
+
+    /// Where the literal text that ends the glob starts, see [`match_literal_end`].
+    literal_end: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -238,29 +241,176 @@ pub fn validate(glob: impl AsRef<[u8]>) -> Result<(), Error> {
 /// pattern was detected as invalid, so tests can check the latter against
 /// [`validate`].
 fn glob_match_internal(glob: &[u8], path: &[u8]) -> (bool, bool) {
-    let mut state = State::default();
-
-    let mut negated = false;
-    while state.glob_index < glob.len() && glob[state.glob_index] == b'!' {
-        negated = !negated;
-        state.glob_index += 1;
+    if glob.first() == Some(&b'!') {
+        return match_negated(glob, path);
     }
+    // Most paths already differ in the literal text that the glob starts with.
+    // The rest is out of line, so that those don't pay for its setup.
+    match match_literal_prefix(glob, path) {
+        Some(length) => match_after_prefix(glob, path, length),
+        None => (false, false),
+    }
+}
 
-    let mut brace_stack = BraceStack::new();
-    let mut invalid_pattern = false;
-    let match_start = state.glob_index;
-    let matched =
-        state.glob_match_from(glob, path, match_start, &mut brace_stack, &mut invalid_pattern);
+/// [`glob_match_internal`] for a glob that starts with `!`.
+#[inline(never)]
+fn match_negated(glob: &[u8], path: &[u8]) -> (bool, bool) {
+    let negations = glob.iter().take_while(|&&c| c == b'!').count();
+    let glob = &glob[negations..];
+    let (matched, invalid_pattern) = glob_match_internal(glob, path);
+    if negations % 2 == 0 {
+        return (matched, invalid_pattern);
+    }
 
     // A negated glob matches every path its pattern does not — for an invalid
     // pattern that would be every path, even when the matcher never reaches
     // the invalid construct (e.g. after an early literal mismatch). Gate the
     // negation flip on validity instead of relying on lazy detection.
-    if negated && !matched && !invalid_pattern && validate(glob).is_err() {
+    if !matched && !invalid_pattern && validate(glob).is_err() {
         return (false, true);
     }
 
-    (negated ^ matched, invalid_pattern)
+    (!matched, invalid_pattern)
+}
+
+/// Finishes [`glob_match_internal`] for a path that has the first `prefix_length`
+/// characters in common with the glob.
+#[inline(never)]
+fn match_after_prefix(glob: &[u8], path: &[u8], prefix_length: usize) -> (bool, bool) {
+    let Some(literal_end) = match_literal_end(&glob[prefix_length..], path) else {
+        return (false, false);
+    };
+    let mut state = State {
+        glob_index: prefix_length,
+        path_index: prefix_length,
+        literal_end: prefix_length + literal_end,
+        ..State::default()
+    };
+    let mut brace_stack = BraceStack::new();
+    let mut invalid_pattern = false;
+    let matched = state.glob_match_from(glob, path, 0, &mut brace_stack, &mut invalid_pattern);
+    (matched, invalid_pattern)
+}
+
+/// Returns the length of the literal text that the glob starts with, or `None` if
+/// the path starts differently, which no wildcard can make up for.
+#[inline(always)]
+fn match_literal_prefix(glob: &[u8], path: &[u8]) -> Option<usize> {
+    let length =
+        glob.iter().zip(path).take_while(|&(&c, &p)| LITERALS[c as usize] == p as u16).count();
+    let is_possible = match glob.get(length) {
+        None => length == path.len(),
+        // On Windows, `/` also stands for `\\`. Leave that to the matcher.
+        Some(&b'/') => path.get(length).is_some_and(|&p| is_separator(p as char)),
+        Some(&c) => !is_literal(c),
+    };
+    is_possible.then_some(length)
+}
+
+/// The characters that always stand for themselves in a glob, outside of a
+/// brace group. Special characters have a value that no byte of a path equals, so
+/// that one comparison tells whether a path has the same literal.
+static LITERALS: [u16; 256] = {
+    let mut literals = [0; 256];
+    let mut c = 0;
+    while c < 256 {
+        literals[c] = match c as u8 {
+            b'*' | b'?' | b'[' | b']' | b'{' | b'}' | b'\\' => u16::MAX,
+            c => c as u16,
+        };
+        c += 1;
+    }
+    literals
+};
+
+#[inline(always)]
+fn is_literal(c: u8) -> bool {
+    LITERALS[c as usize] == c as u16
+}
+
+/// Like `path.ends_with(text)`, but most paths already differ in the last byte.
+#[inline(always)]
+fn ends_with(path: &[u8], text: &[u8]) -> bool {
+    path.len() >= text.len() && path.iter().rev().zip(text.iter().rev()).all(|(p, t)| p == t)
+}
+
+/// Checks that `path` ends with the literal text that ends `glob`, which can
+/// include a final brace group of literals, as in `.{ts,tsx}`. Every match has to
+/// consume that text last, so other paths can be rejected before exploring any
+/// wildcard. Returns where the text starts, or `None` if the path ends differently.
+#[inline(always)]
+fn match_literal_end(glob: &[u8], path: &[u8]) -> Option<usize> {
+    let brace = find_final_brace(glob);
+    let end = brace.unwrap_or(glob.len());
+
+    let mut start = end;
+    // A separator ends the text, since `**/` may match without one.
+    while start > 0 && is_literal(glob[start - 1]) && glob[start - 1] != b'/' {
+        start -= 1;
+    }
+    // An escaped character may stand for another one, as in `\\n`.
+    if start > 0 && start < end && glob[start - 1] == b'\\' {
+        start += 1;
+    }
+
+    let text = &glob[start..end];
+    let is_match = match brace {
+        None => ends_with(path, text),
+        Some(brace) => glob[brace + 1..glob.len() - 1].split(|&c| c == b',').any(|branch| {
+            ends_with(path, branch) && ends_with(&path[..path.len() - branch.len()], text)
+        }),
+    };
+    is_match.then_some(start)
+}
+
+/// Returns the literal text at the start of `glob`, up to a separator. `,` is not
+/// part of it, since it ends a brace branch.
+#[inline(always)]
+fn literal_word(glob: &[u8]) -> &[u8] {
+    let length = glob.iter().take_while(|&&c| is_literal(c) && c != b'/' && c != b',').count();
+    &glob[..length]
+}
+
+/// Like `path.starts_with(text)`, but most paths already differ in the first byte.
+#[inline(always)]
+fn starts_with(path: &[u8], text: &[u8]) -> bool {
+    path.len() >= text.len() && path.iter().zip(text).all(|(p, t)| p == t)
+}
+
+/// Returns the index of the first `c` or separator from `index` on, or the length
+/// of the path. Looks at eight characters at a time.
+#[inline(always)]
+fn find_or_separator(path: &[u8], mut index: usize, c: u8) -> usize {
+    const ONES: u64 = u64::from_ne_bytes([1; 8]);
+    // Sets the high bit of the first byte of `chunk` that is `c`. Bits after it can be wrong.
+    let find = |chunk: u64, c: u8| {
+        let zero_if_found = chunk ^ (ONES * u64::from(c));
+        zero_if_found.wrapping_sub(ONES) & !zero_if_found & (ONES << 7)
+    };
+    while let Some(chunk) = path.get(index..).and_then(|rest| rest.first_chunk()) {
+        let chunk = u64::from_le_bytes(*chunk);
+        let mut found = find(chunk, c) | find(chunk, b'/');
+        if is_separator('\\') {
+            found |= find(chunk, b'\\');
+        }
+        if found != 0 {
+            return index + found.trailing_zeros() as usize / 8;
+        }
+        index += 8;
+    }
+    while index < path.len() && path[index] != c && !is_separator(path[index] as char) {
+        index += 1;
+    }
+    index
+}
+
+/// Finds the `{` of a brace group that ends the glob and has only literals
+/// without separators in it.
+#[inline(always)]
+fn find_final_brace(glob: &[u8]) -> Option<usize> {
+    let (b'}', rest) = glob.split_last()? else { return None };
+    let index = rest.iter().rposition(|&c| !is_literal(c) || c == b'/')?;
+    (rest[index] == b'{' && (index == 0 || rest[index - 1] != b'\\')).then_some(index)
 }
 
 /// Returns the index just past the `]` closing the character class opened by
@@ -330,24 +480,86 @@ impl State {
         self.glob_index = glob_index - 2;
     }
 
+    /// Matches a `*` and the literal word after it, by going to the next place in
+    /// the segment that has the word. Returns `false` if nothing can match.
     #[inline(always)]
-    fn skip_to_separator(&mut self, path: &[u8], is_end_invalid: bool) {
-        if self.path_index == path.len() {
-            self.wildcard.path_index += 1;
-            return;
+    fn match_wildcard(&mut self, glob: &[u8], path: &[u8]) -> bool {
+        let word = literal_word(&glob[self.glob_index..]);
+        if let Some(&first) = word.first() {
+            loop {
+                self.path_index = find_or_separator(path, self.path_index, first);
+                match path.get(self.path_index) {
+                    None => return false,
+                    Some(&p) if p != first => break,
+                    Some(_) if starts_with(&path[self.path_index..], word) => {
+                        self.wildcard.path_index = self.path_index as u32 + 1;
+                        self.glob_index += word.len();
+                        self.path_index += word.len();
+                        return true;
+                    }
+                    Some(_) => self.path_index += 1,
+                }
+            }
+        } else if matches!(glob.get(self.glob_index), None | Some(b'/')) {
+            self.path_index = find_or_separator(path, self.path_index, b'/');
+        }
+        // Before anything else, `*` tries every character in turn.
+
+        self.wildcard.path_index = self.path_index as u32 + 1;
+        if self.path_index < path.len() && is_separator(path[self.path_index] as char) {
+            self.wildcard = self.globstar;
+        }
+        true
+    }
+
+    /// The start of the branch that is chosen for the brace group here, if any.
+    #[inline(always)]
+    fn chosen_branch(&self, glob: &[u8], brace_stack: &BraceStack) -> Option<usize> {
+        if glob.get(self.glob_index) != Some(&b'{') {
+            return None;
+        }
+        brace_stack
+            .iter()
+            .find(|(open_brace_index, _)| *open_brace_index as usize == self.glob_index)
+            .map(|&(_, branch_index)| branch_index as usize)
+    }
+
+    /// Matches a `**/` and the literal word after it, by going to the next segment
+    /// that starts with the word. Returns `false` if there is none.
+    #[inline(always)]
+    fn match_globstar(&mut self, glob: &[u8], path: &[u8], brace_stack: &BraceStack) -> bool {
+        // In a brace group whose branch is already chosen, the word is in the branch.
+        while let Some(branch_index) = self.chosen_branch(glob, brace_stack) {
+            self.glob_index = branch_index;
+            self.brace_depth += 1;
         }
 
-        let mut path_index = self.path_index;
-        while path_index < path.len() && !is_separator(path[path_index] as char) {
-            path_index += 1;
+        let word = literal_word(&glob[self.glob_index..]);
+        while !starts_with(&path[self.path_index..], word) {
+            self.path_index = find_or_separator(path, self.path_index, b'/') + 1;
+            if self.path_index > path.len() {
+                return false;
+            }
         }
 
-        if is_end_invalid || path_index != path.len() {
-            path_index += 1;
+        let separator = find_or_separator(path, self.path_index, b'/');
+        self.wildcard.path_index = separator as u32 + 1;
+        if self.path_index < path.len() {
+            self.globstar = self.wildcard;
         }
+        self.glob_index += word.len();
+        self.path_index += word.len();
+        true
+    }
 
-        self.wildcard.path_index = path_index as u32;
-        self.globstar = self.wildcard;
+    /// Whether only a `*` is left before the literal text that the path is known
+    /// to end with. At the start of a segment, after `**/`, that is a match: the
+    /// text has no separator, so `*` takes the rest of the last segment.
+    #[inline(always)]
+    fn is_final_wildcard(&self, glob: &[u8], path: &[u8]) -> bool {
+        self.glob_index + 1 == self.literal_end
+            && glob[self.glob_index] == b'*'
+            && (self.path_index == 0 || is_separator(path[self.path_index - 1] as char))
     }
 
     #[inline(always)]
@@ -380,6 +592,17 @@ impl State {
         while self.brace_depth > 0 && matches!(glob.get(self.glob_index), Some(b',' | b'}')) {
             self.skip_branch(glob);
         }
+    }
+
+    /// Whether the branch at `branch_index` starts with another character than the
+    /// path, with no wildcard before it to make up for that.
+    #[inline(always)]
+    fn is_branch_mismatch(&self, glob: &[u8], path: &[u8], branch_index: usize) -> bool {
+        self.wildcard.path_index == 0
+            && match (glob.get(branch_index), path.get(self.path_index)) {
+                (Some(&c), Some(&p)) => c != p && c != b'/' && c != b',' && is_literal(c),
+                _ => false,
+            }
     }
 
     fn match_brace_branch(
@@ -438,28 +661,32 @@ impl State {
                     brace_depth -= 1;
                     if brace_depth == 0 {
                         has_closing_brace = true;
-                        if self.match_brace_branch(
-                            glob,
-                            path,
-                            open_brace_index,
-                            branch_index,
-                            brace_stack,
-                            invalid_pattern,
-                        ) {
+                        if !self.is_branch_mismatch(glob, path, branch_index)
+                            && self.match_brace_branch(
+                                glob,
+                                path,
+                                open_brace_index,
+                                branch_index,
+                                brace_stack,
+                                invalid_pattern,
+                            )
+                        {
                             matched = true;
                         }
                         break;
                     }
                 }
                 b',' if brace_depth == 1 => {
-                    if self.match_brace_branch(
-                        glob,
-                        path,
-                        open_brace_index,
-                        branch_index,
-                        brace_stack,
-                        invalid_pattern,
-                    ) {
+                    if !self.is_branch_mismatch(glob, path, branch_index)
+                        && self.match_brace_branch(
+                            glob,
+                            path,
+                            open_brace_index,
+                            branch_index,
+                            brace_stack,
+                            invalid_pattern,
+                        )
+                    {
                         matched = true;
                     }
                     branch_index = self.glob_index + 1;
@@ -507,44 +734,47 @@ impl State {
                         self.wildcard.path_index = self.path_index as u32 + 1;
                         self.wildcard.brace_depth = self.brace_depth as u32;
 
-                        let mut in_globstar = false;
                         if is_globstar {
                             self.glob_index += 2;
+                            let Self { glob_index, brace_depth, .. } = *self;
 
                             // A selected brace branch ends at `,` or `}`, but
                             // brace expansion makes the suffix after the group
                             // logically adjacent to this branch. Resolve those
                             // boundaries before deciding whether `**` occupies
                             // a complete path segment.
-                            let mut after_globstar = self.clone();
-                            after_globstar.skip_branch_ends(glob);
-                            let is_end_invalid = after_globstar.glob_index < glob.len();
+                            self.skip_branch_ends(glob);
 
-                            if (self.glob_index.saturating_sub(match_start) < 3
-                                || glob[self.glob_index - 3] == b'/')
-                                && (after_globstar.glob_index >= glob.len()
-                                    || glob[after_globstar.glob_index] == b'/')
+                            if glob_index.saturating_sub(match_start) < 3
+                                || glob[glob_index - 3] == b'/'
                             {
-                                self.glob_index = after_globstar.glob_index;
-                                self.brace_depth = after_globstar.brace_depth;
-                                if is_end_invalid {
-                                    self.glob_index += 1;
+                                match glob.get(self.glob_index) {
+                                    // A final `**` matches whatever is left.
+                                    None => return true,
+                                    Some(b'/') => {
+                                        self.glob_index += 1;
+                                        if self.is_final_wildcard(glob, path) {
+                                            return true;
+                                        }
+                                        if !self.match_globstar(glob, path, brace_stack) {
+                                            return false;
+                                        }
+                                        continue;
+                                    }
+                                    Some(_) => {}
                                 }
-
-                                self.skip_to_separator(path, is_end_invalid);
-                                in_globstar = true;
                             }
+
+                            // Otherwise, `**` is the same as `*`.
+                            self.glob_index = glob_index;
+                            self.brace_depth = brace_depth;
                         } else {
                             self.glob_index += 1;
                         }
 
-                        if !in_globstar
-                            && self.path_index < path.len()
-                            && is_separator(path[self.path_index] as char)
-                        {
-                            self.wildcard = self.globstar;
+                        if !self.match_wildcard(glob, path) {
+                            return false;
                         }
-
                         continue;
                     }
                     b'?' if self.path_index < path.len()
@@ -614,12 +844,8 @@ impl State {
                         }
                     }
                     b'{' => {
-                        if let Some((_, branch_index)) =
-                            brace_stack.iter().find(|(open_brace_index, _)| {
-                                *open_brace_index == self.glob_index as u32
-                            })
-                        {
-                            self.glob_index = *branch_index as usize;
+                        if let Some(branch_index) = self.chosen_branch(glob, brace_stack) {
+                            self.glob_index = branch_index;
                             self.brace_depth += 1;
                             continue;
                         }

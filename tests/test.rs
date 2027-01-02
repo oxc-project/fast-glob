@@ -1873,4 +1873,122 @@ mod tests {
         assert!(glob_match("!!**", "a/b"));
         assert!(!glob_match("!!!**", "a/b"));
     }
+
+    /// Checks `glob` and its negation against paths that match and that do not.
+    fn check(glob: &str, matching: &[&str], other: &[&str]) {
+        let negated = format!("!{glob}");
+        for path in matching {
+            assert!(glob_match(glob, path), "{glob:?} should match {path:?}");
+            assert!(!glob_match(&negated, path), "{negated:?} should not match {path:?}");
+        }
+        for path in other {
+            assert!(!glob_match(glob, path), "{glob:?} should not match {path:?}");
+            assert!(glob_match(&negated, path), "{negated:?} should match {path:?}");
+        }
+    }
+
+    #[test]
+    fn literal_prefix() {
+        check("src/a.ts", &["src/a.ts"], &["", "src", "src/a.t", "src/a.tsx", "src/b.ts"]);
+        check("a,b/*", &["a,b/", "a,b/c"], &["a,b", "a", "b/c"]);
+        check("src/**", &["src/", "src/a", "src/a/b/"], &["src", "srcs/a", "a/src/b"]);
+        check("app/\\[id\\]/*", &["app/[id]/a"], &["app/i/a", "app/\\[id\\]/a"]);
+        check("app/[id]/*", &["app/i/a"], &["app/[id]/a"]);
+    }
+
+    #[test]
+    fn literal_end() {
+        check("**/*.ts", &[".ts", "a.ts", "a/b/.ts", "a/b.c.ts"], &["", "ts", "a.tsx", "a.ts/b"]);
+        check("a/**/*.ts", &["a/b.ts", "a/.ts", "a/b/c.ts"], &["a.ts", "a", "a/b.js", "b/a/b.ts"]);
+        check("a**/*.ts", &["a/b.ts", "ab/c.ts"], &["a.ts", "a/b/c.ts"]);
+        check("**/b", &["b", "a/b", "a/a/b"], &["ab", "a/ab", "b/a", "b/"]);
+        check("a/**/b", &["a/b", "a/a/b"], &["ab", "a", "b", "a/ab"]);
+        check("ab*b", &["abb", "abab"], &["ab", "ab/b"]);
+        check("*a/b", &["a/b", "ba/b"], &["b", "/b", "b/b", "a/a/b"]);
+        // The last character of the glob is escaped.
+        check("*\\n", &["\n", "a\n"], &["n", "an", "\\n"]);
+        check("*a\\bc", &["a\x08c", "ba\x08c"], &["abc", "a\\bc"]);
+        check("*\\\\n", &["\\n", "a\\n"], &["n", "\n"]);
+        check("**/*.é", &["a.é", "é/.é"], &["a.e", "é"]);
+    }
+
+    #[test]
+    fn literal_end_with_braces() {
+        check("**/*.{ts,tsx}", &["a.ts", "a/b.tsx", ".ts"], &["ts", "a.t", "a.sx", "a.ts/b"]);
+        check(
+            "**/*.test.{ts,tsx}",
+            &["a.test.ts", "a/.test.tsx"],
+            &["a.ts", "test.ts", "a.testts"],
+        );
+        check("**/*{,.ts}", &["", "a", "a/b.ts"], &[]);
+        check("**/a{,.ts}", &["a", "b/a.ts"], &["b", "a.tsx", "ba"]);
+        check("**/*.{b,a.b}", &["x.b", "x.a.b", ".a.b"], &["b", "a/b", "x.a"]);
+        check("**/{a/b,c}", &["a/b", "c", "x/a/b", "x/c"], &["b", "a/d", "xa/b"]);
+        check("**/*{a,{b,c}}", &["a", "xb", "x/c"], &["x", "a/x"]);
+        check("*\\{a,b}", &["{a,b}", "x{a,b}"], &["a", "b", "xa"]);
+        check("*{\\n,b}", &["\n", "a\n", "ab"], &["n", "an"]);
+        check("{a,b}/**/*.{ts,js}", &["a/x.ts", "b/c/x.js"], &["c/x.ts", "a.ts", "a/x.rs"]);
+    }
+
+    #[test]
+    fn wildcards_before_literals() {
+        check(
+            "**/test/**",
+            &["test/", "test/a", "a/test/b/c"],
+            &["test", "a/test", "tests/a", "a"],
+        );
+        check("**/a/*/b", &["a/x/b", "a/a/x/b", "c/a/a/b"], &["a/b", "a/x/y/b", "b"]);
+        check("*a*b/c*", &["ab/c", "xaxb/cx", "aabb/c"], &["ba/c", "a/b/c", "ab/d"]);
+        check("{*,a},b", &["x,b", "a,b", ",b"], &["b", "x/,b"]);
+        check("{**/a,b}/c", &["a/c", "x/a/c", "b/c"], &["x/b/c", "c"]);
+        check("**/{a,b}/**/c", &["a/c", "x/b/y/c"], &["c", "x/c", "ab/c"]);
+        check("a/*/", &["a/b/", "a//"], &["a/b", "a/", "a/b/c/"]);
+    }
+
+    #[test]
+    fn words_after_wildcards() {
+        let dirs = "packages/some-long-directory-name/src";
+        let long = |file: &str| format!("{dirs}/{file}");
+        check(
+            "**/__fixtures__/**",
+            &["__fixtures__/a", &long("__fixtures__/"), &long("__fixture/__fixtures__/a")],
+            &[&long("__fixtures__"), &long("a__fixtures__/b"), &long("__fixtures__s/b")],
+        );
+        check(
+            "**/some-long-*-name/**/*eslint*",
+            &[&long("eslint"), &long("eslin-eeslint.js"), &long("a/b/.eslintrc")],
+            &[&long("eslin/t"), &long("eslint/a"), &long("")],
+        );
+        check("*abcabcabd*", &["abcabcabcabd", "ababcabcabd-"], &["abcabcabc", "abcabcab/d"]);
+        check(
+            "{packages,src}/**/*.{ts,tsx}",
+            &[&long("index.ts"), "src/.tsx"],
+            &[&long("index.js"), "src.ts", "lib/a.ts"],
+        );
+        check("a{**/,b}*{b,ab}", &["ab", "abb", "abab"], &["a", "b"]);
+    }
+
+    #[test]
+    fn repeated_negation() {
+        check("!!**/*.ts", &["a.ts", "a/b.ts"], &["a.js", ""]);
+        check("!src/**/*.ts", &["src", "src/a.js", "lib/a.ts"], &["src/a.ts", "src/a/b.ts"]);
+        check("!!{a,b}/*", &["a/c", "b/"], &["c/a", "a", "!a/c"]);
+        check("\\!a", &["!a"], &["a", "\\!a"]);
+        check("!", &["a", "!"], &[""]);
+        // An invalid pattern matches nothing, negated or not.
+        for glob in ["a[", "!a[", "!!a[", "!!!a[", "!b/{a,", "!!b/{a,"] {
+            for path in ["", "a", "a[", "b/a", "c"] {
+                assert!(!glob_match(glob, path), "{glob:?} should not match {path:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn first_character_of_brace_branches() {
+        check("{a,b}", &["a", "b"], &["", "c", "ab", ","]);
+        check("x{,a,/b}", &["x", "xa", "x/b"], &["xb", "x/", "x,"]);
+        check("x{/a,\\b,?d,[e-g]}y", &["x/ay", "x\x08y", "xzdy", "xfy"], &["xay", "xby", "xy"]);
+        check("{{a,b}c,{,d}}/e", &["ac/e", "bc/e", "/e", "d/e"], &["a/e", "c/e", "dc/e"]);
+        check("{a,b}{,c}{d,e}", &["ad", "bce"], &["cd", "ac", "d"]);
+    }
 }
